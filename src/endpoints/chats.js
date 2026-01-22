@@ -19,7 +19,8 @@ import {
     tryWriteFileSync,
     tryReadFileSync,
     tryDeleteFile,
-    readFirstLine,
+    pickFirstObjectFromJsonFile,
+    ensureAccess,
 } from '../util.js';
 
 const isBackupEnabled = !!getConfigValue('backups.chat.enabled', true, 'boolean');
@@ -318,11 +319,20 @@ async function checkChatIntegrity(filePath, integritySlug) {
     if (!fs.existsSync(filePath)) {
         return true;
     }
+    let chatIntegrity;
+    //This is needed for pickFirstObjectFromJsonFile.
+    ensureAccess(filePath);
 
-    // Parse the first line of the chat file as JSON
-    const firstLine = await readFirstLine(filePath);
-    const jsonData = tryParse(firstLine);
-    const chatIntegrity = jsonData?.chat_metadata?.integrity;
+    try {
+        // Parse the first part of the file to find it's integrity slug.
+        const data = await pickFirstObjectFromJsonFile(filePath, ['chat_metadata', 'integrity']);
+        chatIntegrity = data?.value;
+    } catch (err) {
+        if (err.message === 'Parser cannot parse input: unexpected characters') {
+            console.debug(`${filePath}'s first line is not valid json/jsonl.`);
+        }
+        throw new Error(err);
+    }
 
     // If the chat has no integrity metadata, assume it's intact
     if (!chatIntegrity) {
@@ -343,6 +353,7 @@ async function checkChatIntegrity(filePath, integritySlug) {
  * @property {string} [mes] - The last message in the chat
  * @property {number} [last_mes] - The timestamp of the last message
  * @property {object} [chat_metadata] - Additional chat metadata
+ * @property {number?} [treeSize] - The size of the chatTree, if it exists.
  */
 
 /**
@@ -381,10 +392,15 @@ export async function getChatInfo(pathToFile, additionalData = {}, withMetadata 
         let lastLine;
         let itemCounter = 0;
         rl.on('line', (line) => {
-            if (withMetadata && itemCounter === 0) {
+            if (itemCounter === 0) {
                 const jsonData = tryParse(line);
                 if (jsonData && _.isObjectLike(jsonData.chat_metadata)) {
-                    chatData.chat_metadata = jsonData.chat_metadata;
+                    if (Object.hasOwn(jsonData, 'tree')) {
+                        const tree = jsonData?.tree;
+                        chatData.treeSize = formatBytes(JSON.stringify(tree).length);
+                    }
+
+                    if (withMetadata) chatData.chat_metadata = jsonData.chat_metadata;
                 }
             }
             itemCounter++;
@@ -907,6 +923,13 @@ router.post('/search', validateAvatarUrlMiddleware, function (request, response)
                 continue;
             }
 
+            let treeSize;
+            // Check if the chat file has a tree.
+            if (Array.isArray(data) && data.length && Object.hasOwn(data[0], 'tree')) {
+                const tree = data[0]?.tree;
+                treeSize = formatBytes(JSON.stringify(tree).length);
+            }
+
             const lastMessage = messages[messages.length - 1];
             const lastMesDate = lastMessage?.send_date || new Date(fs.statSync(chatFile.path).mtimeMs).toISOString();
 
@@ -918,6 +941,7 @@ router.post('/search', validateAvatarUrlMiddleware, function (request, response)
                     message_count: messages.length,
                     last_mes: lastMesDate,
                     preview_message: getPreviewMessage(messages),
+                    treeSize,
                 });
                 continue;
             }
@@ -934,6 +958,7 @@ router.post('/search', validateAvatarUrlMiddleware, function (request, response)
                     message_count: messages.length,
                     last_mes: lastMesDate,
                     preview_message: getPreviewMessage(messages),
+                    treeSize,
                 });
             }
         }
