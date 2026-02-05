@@ -1,6 +1,7 @@
 'use strict';
 
 import { DOMPurify } from '../lib.js';
+import { lodash } from '../lib.js';
 
 import { event_types, eventSource, is_send_press, main_api, substituteParams } from '../script.js';
 import { is_group_generating } from './group-chats.js';
@@ -193,6 +194,66 @@ class Prompt {
         this.injection_order = injection_order ?? DEFAULT_ORDER;
         this.injection_trigger = injection_trigger ?? [];
     }
+}
+
+/**
+ * @typedef {Object} PromptOrderItem
+ * @property {string} identifier - The identifier of the prompt.
+ * @property {boolean} enabled - Indicates if the prompt is enabled.
+ */
+
+/**
+ * @typedef {Object} PromptOrderFolder
+ * @property {string} identifier - The id of the prompt folder.
+ * @property {boolean} enabled - Indicates if the prompt folder is enabled.
+ * @property {boolean} expanded - Indicates if the prompt folder is expanded.
+ * @property {string} name - The name of the prompt folder.
+ * QUESTION: should we support nested prompt folders?
+ * @property {PromptOrderItem[]} items - The items in the prompt folder.
+ */
+
+/**
+ * @typedef {PromptOrderItem|PromptOrderFolder} PromptOrderTree
+ */
+
+/**
+ * @param {PromptOrderTree} tree
+ * @returns {tree is PromptOrderFolder}
+ */
+function isPromptOrderFolder(tree) {
+    return lodash.has(tree, 'items');
+}
+
+/**
+ * @param {PromptOrderTree} tree
+ * @returns {PromptOrderItem[]}
+ */
+function flattenPromptTreeToItems(tree) {
+    if (isPromptOrderFolder(tree)) {
+        return tree.items.map(item => {
+            const result = /** @type {PromptOrderItem} */({});
+            // allow set operations, backward compability for third-party extensions that still use getPromptOrderEntry to set the enabled property
+            Object.defineProperties(result, {
+                identifier: {
+                    get: () => item.identifier,
+                    set: (value) => {
+                        item.identifier = value;
+                    },
+                },
+                enabled: {
+                    get: () => tree.enabled && item.enabled,
+                    set: (value) => {
+                        if (value) {
+                            tree.enabled = true;
+                        }
+                        item.enabled = value;
+                    },
+                },
+            });
+            return result;
+        });
+    }
+    return [tree];
 }
 
 /**
@@ -415,6 +476,15 @@ class PromptManager {
         /** Character reset button click*/
         this.handleCharacterReset = () => { };
 
+        /** Expand folder button click */
+        this.handleExpandFolder = () => { };
+
+        /** New folder button click */
+        this.handleNewFolder = () => { };
+
+        /** Save folder button click */
+        this.handleSaveFolder = () => { };
+
         /** Debounced version of render */
         this.renderDebounced = debounce(this.render.bind(this), debounce_timeout.relaxed);
     }
@@ -441,12 +511,21 @@ class PromptManager {
 
         // Enable and disable prompts
         this.handleToggle = (event) => {
-            const promptID = event.target.closest('.' + this.configuration.prefix + 'prompt_manager_prompt').dataset.pmIdentifier;
-            const promptOrderEntry = this.getPromptOrderEntry(this.activeCharacter, promptID);
-            const counts = this.tokenHandler.getCounts();
+            const element = event.target.closest(`.${this.configuration.prefix}prompt_manager_prompt`);
+            const identifier = element.dataset.pmIdentifier;
+            if (element.type === 'prompt') {
+                const item = this.getPromptOrderTreeForCharacter(this.activeCharacter).flatMap(flattenPromptTreeToItems).find(item => item.identifier === identifier);
+                const counts = this.tokenHandler.getCounts();
+                counts[identifier] = null;
+                item.enabled = !item.enabled;
+            } else {
+                const folder = this.getPromptOrderTreeForCharacter(this.activeCharacter).find(item => item.identifier === identifier);
+                if (!folder || !isPromptOrderFolder(folder)) return;
+                const counts = this.tokenHandler.getCounts();
+                folder.items.map(item => item.identifier).forEach(identifier => counts[identifier] = null);
+                folder.enabled = !folder.enabled;
+            }
 
-            counts[promptID] = null;
-            promptOrderEntry.enabled = !promptOrderEntry.enabled;
             this.render();
             this.saveServiceSettings();
         };
@@ -456,12 +535,18 @@ class PromptManager {
             this.clearEditForm();
             this.clearInspectForm();
 
-            const promptID = event.target.closest('.' + this.configuration.prefix + 'prompt_manager_prompt').dataset.pmIdentifier;
-            const prompt = this.getPromptById(promptID);
-
-            this.loadPromptIntoEditForm(prompt);
-
-            this.showPopup();
+            const element = event.target.closest(`.${this.configuration.prefix}prompt_manager_prompt`);
+            const identifier = element.dataset.pmIdentifier;
+            if (element.type === 'prompt') {
+                const prompt = this.getPromptById(identifier);
+                this.loadPromptIntoEditForm(prompt);
+                this.showPopup();
+            } else {
+                const folder = this.getPromptOrderTreeForCharacter(this.activeCharacter).find(item => item.identifier === identifier);
+                if (!folder || !isPromptOrderFolder(folder)) return;
+                this.loadFolderIntoEditFolderForm(folder);
+                this.showPopup('edit_folder');
+            }
         };
 
         // Open edit form and load selected prompt
@@ -482,10 +567,8 @@ class PromptManager {
         // Detach selected prompt from list form and close edit form
         this.handleDetach = (event) => {
             if (null === this.activeCharacter) return;
-            const promptID = event.target.closest('.' + this.configuration.prefix + 'prompt_manager_prompt').dataset.pmIdentifier;
-            const prompt = this.getPromptById(promptID);
-
-            this.detachPrompt(prompt, this.activeCharacter);
+            const identifier = event.target.closest(`.${this.configuration.prefix}prompt_manager_prompt`).dataset.pmIdentifier;
+            this.detachByIdentifier(identifier, this.activeCharacter);
             this.hidePopup();
             this.clearEditForm();
             this.render();
@@ -638,7 +721,7 @@ class PromptManager {
 
             let promptOrder = [];
             if ('global' === this.configuration.promptOrder.strategy) {
-                promptOrder = this.getPromptOrderForCharacter({ id: this.configuration.promptOrder.dummyId });
+                promptOrder = this.getPromptOrderTreeForCharacter({ id: this.configuration.promptOrder.dummyId });
             } else if ('character' === this.configuration.promptOrder.strategy) {
                 promptOrder = [];
             } else {
@@ -660,7 +743,7 @@ class PromptManager {
                 return userPrompts;
             }, []);
 
-            const characterList = this.getPromptOrderForCharacter(this.activeCharacter);
+            const characterList = this.getPromptOrderTreeForCharacter(this.activeCharacter);
 
             const exportPrompts = {
                 prompts: characterPrompts,
@@ -720,6 +803,42 @@ class PromptManager {
                     this.render();
                     this.saveServiceSettings();
                 });
+        };
+
+        this.handleExpandFolder = (event) => {
+            const id = event.target.closest(`.${this.configuration.prefix}prompt_manager_prompt[type="folder"]`).dataset.pmIdentifier;
+            const folder = this.getPromptOrderTreeForCharacter(this.activeCharacter).find(item => item.identifier === id);
+            if (!folder || !isPromptOrderFolder(folder)) return;
+            folder.expanded = !folder.expanded;
+
+            this.render();
+            this.saveServiceSettings();
+        };
+
+        this.handleNewFolder = () => {
+            const folder = {
+                identifier: this.getUuidv4(),
+                name: 'New Folder',
+                enabled: true,
+                items: [],
+            };
+            this.getPromptOrderTreeForCharacter(this.activeCharacter).unshift(folder);
+
+            this.log('created folder: ' + folder.identifier);
+
+            this.render();
+            this.saveServiceSettings();
+        };
+
+        this.handleSaveFolder = (event) => {
+            const folderId = event.target.dataset.pmFolder;
+            const folder = this.getPromptOrderTreeForCharacter(this.activeCharacter).find(item => item.identifier === folderId);
+            if (!folder || !isPromptOrderFolder(folder)) return;
+            this.updateFolderWithFolderEditForm(folder);
+            this.hidePopup();
+            this.clearEditFolderForm();
+            this.render();
+            this.saveServiceSettings();
         };
 
         // Fill quick edit fields for the first time
@@ -802,15 +921,18 @@ class PromptManager {
         // Prepare prompt edit form buttons
         document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_save').addEventListener('click', this.handleSavePrompt);
         document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_reset').addEventListener('click', this.handleResetPrompt);
+        document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_folder_save').addEventListener('click', this.handleSaveFolder);
 
         const closeAndClearPopup = () => {
             this.hidePopup();
             this.clearEditForm();
+            this.clearEditFolderForm();
             this.clearInspectForm();
         };
 
         // Clear forms on closing the popup
         document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_close').addEventListener('click', closeAndClearPopup);
+        document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_folder_close').addEventListener('click', closeAndClearPopup);
         document.getElementById(this.configuration.prefix + 'prompt_manager_popup_close_button').addEventListener('click', closeAndClearPopup);
         closeAndClearPopup();
 
@@ -919,6 +1041,12 @@ class PromptManager {
         prompt.forbid_overrides = forbidOverridesField.checked;
     }
 
+    updateFolderWithFolderEditForm(folder) {
+        const folderNameField = /** @type {HTMLInputElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_folder_name'));
+
+        folder.name = folderNameField.value;
+    }
+
     /**
      * Find a prompt by its identifier and update it with the provided object.
      * @param {string} identifier - The identifier of the prompt.
@@ -959,10 +1087,14 @@ class PromptManager {
      * @returns {void}
      */
     appendPrompt(prompt, character) {
-        const promptOrder = this.getPromptOrderForCharacter(character);
-        const index = promptOrder.findIndex(entry => entry.identifier === prompt.identifier);
-
-        if (-1 === index) promptOrder.unshift({ identifier: prompt.identifier, enabled: false });
+        const promptOrder = this.getPromptOrderTreeForCharacter(character);
+        const found = promptOrder.some(entry => {
+            if (isPromptOrderFolder(entry)) {
+                return entry.items.some(item => item.identifier === prompt.identifier);
+            }
+            return entry.identifier === prompt.identifier;
+        });
+        if (!found) promptOrder.unshift({ identifier: prompt.identifier, enabled: false });
     }
 
     /**
@@ -973,10 +1105,13 @@ class PromptManager {
      */
     // Remove a prompt from the current characters prompt list
     detachPrompt(prompt, character) {
-        const promptOrder = this.getPromptOrderForCharacter(character);
-        const index = promptOrder.findIndex(entry => entry.identifier === prompt.identifier);
-        if (-1 === index) return;
-        promptOrder.splice(index, 1);
+        this.detachByIdentifier(prompt.identifier, character);
+    }
+
+    detachByIdentifier(identifier, character) {
+        const promptOrder = this.getPromptOrderTreeForCharacter(character);
+        lodash.remove(promptOrder, entry => entry.identifier === identifier);
+        promptOrder.filter(isPromptOrderFolder).forEach(folder => lodash.remove(folder.items, item => item.identifier === identifier));
     }
 
     /**
@@ -1024,14 +1159,15 @@ class PromptManager {
         this.serviceSettings.prompts.forEach(prompt => prompt && (prompt.identifier = prompt.identifier ?? this.getUuidv4()));
 
         if (this.activeCharacter) {
-            const promptReferences = this.getPromptOrderForCharacter(this.activeCharacter);
-            for (let i = promptReferences.length - 1; i >= 0; i--) {
-                const reference = promptReferences[i];
-                if (reference && -1 === this.serviceSettings.prompts.findIndex(prompt => prompt.identifier === reference.identifier)) {
-                    promptReferences.splice(i, 1);
-                    this.log('Removed unused reference: ' + reference.identifier);
-                }
-            }
+            const promptOrder = this.getPromptOrderTreeForCharacter(this.activeCharacter);
+            lodash.difference(
+                promptOrder.flatMap(flattenPromptTreeToItems).map(prompt => prompt.identifier),
+                this.serviceSettings.prompts.map(prompt => prompt.identifier),
+            )
+                .forEach(unused => {
+                    this.detachByIdentifier(unused, this.activeCharacter);
+                    this.log('Removed unused reference: ' + unused);
+                });
         }
     }
 
@@ -1201,11 +1337,20 @@ class PromptManager {
     }
 
     /**
-     * Get the order of prompts for a specific character. If no character is specified or the character doesn't have a prompt list, an empty array is returned.
-     * @param {object|null} character - The character to get the prompt list for.
-     * @returns {Partial<Prompt>[]} The prompt list for the character, or an empty array.
+     * Get the flattened order of prompts for a specific character. If no character is specified or the character doesn't have a prompt list, an empty array is returned.
+     * @param {object|null} character - The character to get the flattened prompt list for.
+     * @returns {PromptOrderItem[]} The flattened prompt list for the character, or an empty array.
      */
     getPromptOrderForCharacter(character) {
+        return this.getPromptOrderTreeForCharacter(character).flatMap(flattenPromptTreeToItems);
+    }
+
+    /**
+     * Get the tree of prompts for a specific character. If no character is specified or the character doesn't have a prompt list, an empty array is returned.
+     * @param {object|null} character - The character to get the prompt tree for.
+     * @returns {PromptOrderTree[]} The prompt tree for the character, or an empty array.
+     */
+    getPromptOrderTreeForCharacter(character) {
         return !character ? [] : (this.serviceSettings.prompt_order.find(list => String(list.character_id) === String(character.id))?.order ?? []);
     }
 
@@ -1464,6 +1609,18 @@ class PromptManager {
     }
 
     /**
+     * Loads a given folder into the edit folder form fields.
+     * @param {PromptOrderFolder} folder
+     */
+    loadFolderIntoEditFolderForm(folder) {
+        const nameField = /** @type {HTMLInputElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_folder_name'));
+        nameField.value = folder.name ?? '';
+
+        const saveFolderButton = document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_folder_save');
+        saveFolderButton.dataset.pmFolder = folder.identifier;
+    }
+
+    /**
      * Clears all input fields in the edit form.
      */
     clearEditForm() {
@@ -1508,6 +1665,11 @@ class PromptManager {
         inspectArea.style.display = 'none';
         const messageList = document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_inspect_list');
         messageList.innerHTML = '';
+    }
+
+    clearEditFolderForm() {
+        const folderNameField = /** @type {HTMLInputElement} */(document.getElementById(this.configuration.prefix + 'prompt_manager_popup_entry_form_folder_name'));
+        folderNameField.value = '';
     }
 
     /**
@@ -1639,9 +1801,10 @@ class PromptManager {
             rangeBlockDiv.querySelector('#prompt-manager-reset-character').addEventListener('click', this.handleCharacterReset);
 
             const footerDiv = rangeBlockDiv.querySelector(`.${this.configuration.prefix}prompt_manager_footer`);
-            footerDiv.querySelector('.menu_button:nth-child(2)').addEventListener('click', this.handleAppendPrompt);
+            footerDiv.querySelector('.menu_button.fa-file-import').addEventListener('click', this.handleAppendPrompt);
             footerDiv.querySelector('.caution').addEventListener('click', this.handleDeletePrompt);
-            footerDiv.querySelector('.menu_button:last-child').addEventListener('click', this.handleNewPrompt);
+            footerDiv.querySelector('.menu_button.fa-folder-plus').addEventListener('click', this.handleNewFolder);
+            footerDiv.querySelector('.menu_button.fa-plus-square').addEventListener('click', this.handleNewPrompt);
             footerDiv.querySelector('select').selectedIndex = selectedPromptIndex;
 
             // Add prompt export dialogue and options
@@ -1663,11 +1826,10 @@ class PromptManager {
 
         let listItemHtml = await renderTemplateAsync('promptManagerListHeader', { prefix });
 
-        this.getPromptsForCharacter(this.activeCharacter).forEach(prompt => {
-            if (!prompt) return;
+        const renderItem = (order, listClass = 'li') => {
+            const prompt = this.getPromptById(order.identifier);
 
-            const listEntry = this.getPromptOrderEntry(this.activeCharacter, prompt.identifier);
-            const enabledClass = listEntry.enabled ? '' : `${prefix}prompt_manager_prompt_disabled`;
+            const enabledClass = order.enabled ? '' : `${prefix}prompt_manager_prompt_disabled`;
             const draggableClass = `${prefix}prompt_manager_prompt_draggable`;
             const markerClass = prompt.marker ? `${prefix}prompt_manager_marker` : '';
             const tokens = this.tokenHandler?.getCounts()[prompt.identifier] ?? 0;
@@ -1677,14 +1839,14 @@ class PromptManager {
             let warningTitle = '';
 
             const tokenBudget = this.serviceSettings.openai_max_context - this.serviceSettings.openai_max_tokens;
-            if (this.tokenUsage > tokenBudget * 0.8 &&
-                'chatHistory' === prompt.identifier) {
+            if (this.tokenUsage > tokenBudget * 0.8 && 'chatHistory' === prompt.identifier) {
                 const warningThreshold = this.configuration.warningTokenThreshold;
                 const dangerThreshold = this.configuration.dangerTokenThreshold;
 
                 if (tokens <= dangerThreshold) {
                     warningClass = 'fa-solid tooltip fa-triangle-exclamation text_danger';
-                    warningTitle = 'Very little of your chat history is being sent, consider deactivating some other prompts.';
+                    warningTitle =
+                        'Very little of your chat history is being sent, consider deactivating some other prompts.';
                 } else if (tokens <= warningThreshold) {
                     warningClass = 'fa-solid tooltip fa-triangle-exclamation text_warning';
                     warningTitle = 'Only a few messages worth chat history are being sent.';
@@ -1714,7 +1876,7 @@ class PromptManager {
             let toggleSpanHtml = '';
             if (this.isPromptToggleAllowed(prompt)) {
                 toggleSpanHtml = `
-                    <span class="prompt-manager-toggle-action ${listEntry.enabled ? 'fa-solid fa-toggle-on' : 'fa-solid fa-toggle-off'}"></span>
+                    <span class="prompt-manager-toggle-action ${order.enabled ? 'fa-solid fa-toggle-on' : 'fa-solid fa-toggle-off'}"></span>
                 `;
             } else {
                 toggleSpanHtml = '<span class="fa-solid"></span>';
@@ -1722,11 +1884,21 @@ class PromptManager {
 
             const encodedName = escapeHtml(prompt.name);
             const isMarkerPrompt = prompt.marker && prompt.injection_position !== INJECTION_POSITION.ABSOLUTE;
-            const isSystemPrompt = !prompt.marker && prompt.system_prompt && prompt.injection_position !== INJECTION_POSITION.ABSOLUTE && !prompt.forbid_overrides;
-            const isImportantPrompt = !prompt.marker && prompt.system_prompt && prompt.injection_position !== INJECTION_POSITION.ABSOLUTE && prompt.forbid_overrides;
-            const isUserPrompt = !prompt.marker && !prompt.system_prompt && prompt.injection_position !== INJECTION_POSITION.ABSOLUTE;
+            const isSystemPrompt =
+                !prompt.marker &&
+                prompt.system_prompt &&
+                prompt.injection_position !== INJECTION_POSITION.ABSOLUTE &&
+                !prompt.forbid_overrides;
+            const isImportantPrompt =
+                !prompt.marker &&
+                prompt.system_prompt &&
+                prompt.injection_position !== INJECTION_POSITION.ABSOLUTE &&
+                prompt.forbid_overrides;
+            const isUserPrompt =
+                !prompt.marker && !prompt.system_prompt && prompt.injection_position !== INJECTION_POSITION.ABSOLUTE;
             const isInjectionPrompt = prompt.injection_position === INJECTION_POSITION.ABSOLUTE;
-            const isOverriddenPrompt = Array.isArray(this.overriddenPrompts) && this.overriddenPrompts.includes(prompt.identifier);
+            const isOverriddenPrompt =
+                Array.isArray(this.overriddenPrompts) && this.overriddenPrompts.includes(prompt.identifier);
             const importantClass = isImportantPrompt ? `${prefix}prompt_manager_important` : '';
             const iconLookup = prompt.role === 'system' && (prompt.marker || prompt.system_prompt) ? '' : prompt.role;
 
@@ -1738,8 +1910,8 @@ class PromptManager {
             const roleIcon = promptRoles[iconLookup]?.roleIcon || '';
             const roleTitle = promptRoles[iconLookup]?.roleTitle || '';
 
-            listItemHtml += `
-                <li class="${prefix}prompt_manager_prompt ${draggableClass} ${enabledClass} ${markerClass} ${importantClass}" data-pm-identifier="${escapeHtml(prompt.identifier)}">
+            return `
+                <${listClass} class="${prefix}prompt_manager_prompt ${draggableClass} ${enabledClass} ${markerClass} ${importantClass}" type="prompt" data-pm-identifier="${escapeHtml(prompt.identifier)}">
                     <span class="drag-handle">☰</span>
                     <span class="${prefix}prompt_manager_prompt_name" data-pm-name="${encodedName}">
                         ${isMarkerPrompt ? '<span class="fa-fw fa-solid fa-thumb-tack" title="Marker"></span>' : ''}
@@ -1761,8 +1933,42 @@ class PromptManager {
                     </span>
 
                     <span class="prompt_manager_prompt_tokens" data-pm-tokens="${calculatedTokens}"><span class="${warningClass}" title="${warningTitle}"> </span>${calculatedTokens}</span>
+                </${listClass}>
+            `;
+        };
+
+        const renderFolder = (order) => {
+            const encodedName = escapeHtml(order.name);
+
+            const enabledClass = order.enabled ? '' : `${prefix}prompt_manager_prompt_disabled`;
+            const draggableClass = `${prefix}prompt_manager_prompt_draggable`;
+
+            return `
+                <li class="${prefix}prompt_manager_prompt ${draggableClass} ${enabledClass} ${order.expanded ? 'expanded' : ''}" type="folder" data-pm-identifier="${escapeHtml(order.identifier)}">
+                    <span class="drag-handle">☰</span>
+                    <span class="${prefix}prompt_manager_prompt_name" data-pm-name="${encodedName}">
+                        <span class="fa-fw fa-solid fa-folder" title="Folder"></span>
+                        <span title="${encodedName}">${encodedName}</span>
+                    </span>
+                    <span>
+                        <span class="prompt_manager_prompt_controls">
+                            <span title="Remove" class="prompt-manager-detach-action caution fa-solid fa-chain-broken fa-xs"></span>
+                            <span title="edit" class="prompt-manager-edit-action fa-solid fa-pencil fa-xs"></span>
+                            <span class="prompt-manager-toggle-action ${order.enabled ? 'fa-solid fa-toggle-on' : 'fa-solid fa-toggle-off'}"></span>
+                        </span>
+                    </span>
+                    <span title="expand" class="prompt-manager-expand-action fa-fw fa-solid ${order.expanded ? 'fa-chevron-up' : 'fa-chevron-down'}"></span>
+
+                    <div class="${prefix}prompt_manager_prompt_items">
+                        ${order.items.map(item => renderItem(item, 'ul')).join('')}
+                    </div>
                 </li>
             `;
+        };
+
+        this.getPromptOrderTreeForCharacter(this.activeCharacter).forEach(order => {
+            if (!order) return;
+            listItemHtml += isPromptOrderFolder(order) ? renderFolder(order) : renderItem(order);
         });
 
         promptManagerList.insertAdjacentHTML('beforeend', listItemHtml);
@@ -1782,6 +1988,10 @@ class PromptManager {
 
         Array.from(promptManagerList.querySelectorAll('.prompt-manager-toggle-action')).forEach(el => {
             el.addEventListener('click', this.handleToggle);
+        });
+
+        Array.from(promptManagerList.querySelectorAll('.prompt-manager-expand-action')).forEach(el => {
+            el.addEventListener('click', this.handleExpandFolder);
         });
     }
 
@@ -1852,12 +2062,12 @@ class PromptManager {
         this.log('Prompt import succeeded');
 
         if ('global' === this.configuration.promptOrder.strategy) {
-            const promptOrder = this.getPromptOrderForCharacter({ id: this.configuration.promptOrder.dummyId });
+            const promptOrder = this.getPromptOrderTreeForCharacter({ id: this.configuration.promptOrder.dummyId });
             Object.assign(promptOrder, importData.data.prompt_order);
             this.log('Prompt order import succeeded');
         } else if ('character' === this.configuration.promptOrder.strategy) {
             if ('character' === importData.type) {
-                const promptOrder = this.getPromptOrderForCharacter(this.activeCharacter);
+                const promptOrder = this.getPromptOrderTreeForCharacter(this.activeCharacter);
                 Object.assign(promptOrder, importData.data.prompt_order);
                 this.log(`Prompt order import for character ${this.activeCharacter.name} succeeded`);
             }
@@ -1913,8 +2123,6 @@ class PromptManager {
 
     /**
      * Makes the prompt list draggable and handles swapping of two entries in the list.
-     * @typedef {Object} Entry
-     * @property {string} identifier
      * @returns {void}
      */
     makeDraggable() {
@@ -1922,11 +2130,38 @@ class PromptManager {
             delay: this.configuration.sortableDelay,
             handle: isMobile() ? '.drag-handle' : null,
             items: `.${this.configuration.prefix}prompt_manager_prompt_draggable`,
-            update: (event, ui) => {
-                const promptOrder = this.getPromptOrderForCharacter(this.activeCharacter);
-                const promptListElement = $(`#${this.configuration.prefix}prompt_manager_list`).sortable('toArray', { attribute: 'data-pm-identifier' });
-                const idToObjectMap = new Map(promptOrder.map(prompt => [prompt.identifier, prompt]));
-                const updatedPromptOrder = promptListElement.map(identifier => idToObjectMap.get(identifier));
+            update: () => {
+                const updatedPromptOrder = $(
+                    `#${this.configuration.prefix}prompt_manager_list > .${this.configuration.prefix}prompt_manager_prompt_draggable`,
+                ).toArray()
+                    .map(element => {
+                        const $element = $(element);
+                        const identifier = $element.data('pm-identifier');
+                        const enabled = !$element.hasClass(`${this.configuration.prefix}prompt_manager_prompt_disabled`);
+                        if ($element.is('[type="prompt"]')) {
+                            return {
+                                identifier,
+                                enabled,
+                            };
+                        } else {
+                            return {
+                                identifier,
+                                enabled,
+                                expanded: $element.hasClass('expanded'),
+                                name: lodash.unescape($element.children(`.${this.configuration.prefix}prompt_manager_prompt_name`).data('pm-name')),
+                                items: $element.find(`.${this.configuration.prefix}prompt_manager_prompt`).toArray().map(element => {
+                                    const $element = $(element);
+                                    const identifier = $element.data('pm-identifier');
+                                    const enabled = !$element.hasClass(`${this.configuration.prefix}prompt_manager_prompt_disabled`);
+                                    return {
+                                        identifier,
+                                        enabled,
+                                    };
+                                }),
+                            };
+                        }
+                    },
+                    );
 
                 this.removePromptOrderForCharacter(this.activeCharacter);
                 this.addPromptOrderForCharacter(this.activeCharacter, updatedPromptOrder);
